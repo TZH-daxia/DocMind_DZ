@@ -59,7 +59,7 @@ class Settings(BaseSettings):
     log_retention_days: int = 14
 
     # 单文件上传限制（一个文件一个任务，不接受一次传多个文件）
-    max_file_size_mb: int = 50
+    max_file_size_mb: int = 20
     max_pages: int = 30
     # 暂不支持图片文件（png/jpg 等）
     allowed_extensions: tuple[str, ...] = (

@@ -43,11 +43,11 @@ DocMind DZ 自带入口容器并换用备用端口，从而完全不依赖、也
 | 环境变量前缀 | `DOCMIND_` | `DOCMIND_DZ_` | Dockerfile `ENV` 全部改名 |
 | 日志配置 | `DOCMIND_SYSTEM_LOG_FILE`（文件路径） | `DOCMIND_DZ_LOG_DIR`（**目录**） | 容器内 `/app/logs`，文件名按天 `app.log.YYYY-MM-DD` |
 | LibreOffice | 需要 `python3-uno`（XLS 行高修正脚本） | 只用 `soffice` 命令行转 PDF | 只装 `libreoffice-writer/calc`，不装 uno |
-| 上传体积 | 单文件 50MB | 一次最多 5 个文件 × 50MB | `client_max_body_size` 从 50m 提到 **256m** |
+| 上传体积 | 单文件 50MB | 单文件 20MB，单票最多 5 个文件 | `client_max_body_size` 保持 **256m**，为单票多文件留余量 |
 | 前端 | 联调用，公网 404 | 同为联调用，公网 404 | 一致 |
 
-> **上传体积这一条最容易漏**：只按单文件 50MB 配 `client_max_body_size 50m`，
-> 一次传 3 个 20MB 的分单就会被 nginx 拦成 413，而应用侧日志里什么都没有。
+> **上传体积这一条最容易漏**：nginx 限制的是整个 HTTP 请求。单票模式最多同时上传
+> 5 个各 20MB 的文件，设置为 256m 可为 multipart 请求留余量；批量模式是一个文件一个请求。
 
 ---
 
@@ -318,7 +318,7 @@ DOCMIND_DZ_OFFICE_CONCURRENCY=1      # soffice 单实例，必须串行
 | 改了 `.env` 没生效 | 少了 `--force-recreate` |
 | 改了 nginx 配置没生效 | 少了 `nginx -s reload` |
 | `/health` 里 `model_configured: false` | `DOCMIND_DZ_MODEL_API_KEY` 为空，或改了 `.env` 没 `--force-recreate`。容器不会崩，但任务一定失败 |
-| 上传大文件 413 | `client_max_body_size` 小于单文件上限；接口只收单个文件，按 `MAX_FILE_SIZE_MB`（默认 50MB）留余量即可（当前 256m） |
+| 上传大文件 413 | `client_max_body_size` 小于整个请求大小；单票最多 5 个文件，单文件默认上限 20MB（当前 nginx 为 256m） |
 | 任务大面积报"模型调用失败" | 主模型侧问题（限流 / 欠费 / 地域故障）。看日志有没有切换兜底；仍失败则检查兜底 Key 与配额 |
 | 进度条不动 | SSE 被缓冲 → 检查 `proxy_buffering off` 与 `proxy_read_timeout` |
 | DOC/XLS 没页面图，只有文字 | 镜像里 soffice 不可用，退化成纯文本解析 → `docker compose exec docmind-dz which soffice`、`soffice --version` |

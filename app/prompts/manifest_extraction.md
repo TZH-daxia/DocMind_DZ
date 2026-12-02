@@ -79,7 +79,7 @@
         "hbh": "K4917",
         "hbrq": "2026-09-30",
         "companytitle_fhr_hawb": "PLATINUM CARGO LOGISTICS, INC.",
-        "address_fhr_hawb": "4900 W. HWY 83 | SUITE 103 MCALLEN, TX 78501",
+        "address_fhr_hawb": "4900 W. HWY 83 SUITE 103 MCALLEN, TX 78501",
         "city_fhr_hawb": "MCALLEN",
         "postcode_fhr_hawb": "78501",
         "companycode_fhr_hawb": "US",

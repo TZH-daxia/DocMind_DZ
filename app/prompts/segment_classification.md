@@ -19,14 +19,14 @@
 
 ## 输出格式
 
-只输出 JSON 数组，每页一个对象，顺序与输入一致：
+只输出一个 JSON 对象，`pages` 数组中每页一个对象，顺序与输入一致：
 
 ```json
-[
+{"pages": [
   {"page": 1, "kind": "master_bill", "doc_no": "999-12345678", "continuation": false, "confidence": 0.96, "reason": "标题为 MASTER AIR WAYBILL"},
   {"page": 2, "kind": "house_bill", "doc_no": "SHA1234567", "continuation": false, "confidence": 0.93, "reason": "标题为 HAWB"},
   {"page": 3, "kind": "manifest", "doc_no": null, "continuation": false, "confidence": 0.95, "reason": "标题为 CARGO MANIFEST，表格多行"}
-]
+]}
 ```
 
 不要输出解释、不要代码围栏以外的内容。

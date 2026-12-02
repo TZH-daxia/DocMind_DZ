@@ -90,7 +90,16 @@ FLIGHT_HINT_PATTERN = re.compile(
     r"始发港|目的港|ORIGIN|DESTINATION|FLIGHT|航班", re.IGNORECASE
 )
 CONTINUATION_HINT_PATTERN = re.compile(
-    r"续页|接上页|CONTD?\.?|CONTINUED|PAGE\s*\d+\s*(?:OF|/)\s*\d+", re.IGNORECASE
+    r"续页|接上页|\b(?:CONT|CONT['’]?D|CONTINUED)\b\.?|"
+    r"\bPAGE\s*\d+\s*(?:OF|/)\s*\d+\b",
+    re.IGNORECASE,
+)
+
+# 只认页首独立标题，避免运单正文偶尔引用条款时误排除整张单据。
+TERMS_HEADING_PATTERN = re.compile(
+    r"^\s*(?:NOTICE\s+CONCERNING\s+CARRIER['’]S\s+LIMITATION\s+OF\s+LIABILITY|"
+    r"CONDITIONS\s+OF\s+CONTRACT)\s*[.:：]?\s*$",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 NOISE_DOC_NOS = {
@@ -387,6 +396,8 @@ def classify_page_by_rules(text: str, previous_kind: DocKind | None) -> PageKind
         return PageKind(index=0, kind=None, confidence=0.0, evidence=["页面文本为空"])
 
     head = _head_lines(normalized)
+    if TERMS_HEADING_PATTERN.search(head):
+        return PageKind(index=0, kind="other", confidence=0.95, evidence=["运输条款说明页"])
     manifest_hits = _manifest_hits(normalized)
     house_hits = _hit_labels(HOUSE_LABEL_PATTERNS, normalized)
     hawb_no = find_hawb_no(normalized)

@@ -1,5 +1,5 @@
 ﻿import { api } from "./api.js";
-import { NODES, REASON_LABEL, STATUS_CLASS, STATUS_LABEL } from "./constants.js";
+import { NODES, REASON_LABEL, STATUS_CLASS, STATUS_LABEL } from "./constants.js?v=20261202";
 import {
   closeSubmitDialog,
   isSubmitDialogOpen,
@@ -239,9 +239,11 @@ function renderSelectedFile() {
 /* 任务级事件，不是流水线节点，不放进节点列表 */
 const IGNORED_STEPS = new Set(["处理失败"]);
 
-/* 旧任务的节点名兼容：改名前的「抽取分单与舱单字段」并到新名上 */
+/* 合并节点包装事件与内部事件，也兼容历史任务使用的名称。 */
 const STEP_ALIASES = {
   抽取分单与舱单字段: "抽取分单或舱单字段",
+  分单局部精读: "局部精读",
+  舱单局部精读: "局部精读",
 };
 
 function stepLabel(step) {
@@ -266,7 +268,7 @@ function nodeRows() {
   /*
    * 固定渲染 NODES 全部 7 行，再追加事件里出现的未知步骤。
    *
-   * 条件边跳过、且没有 skipped 事件的节点（典型：只有舱单时的「分单局部精读」）
+   * 条件边跳过、且没有 skipped 事件的节点（例如只有主单时的「局部精读」）
    * 也要保留一行，用「已跳过 + 原因」说明为什么没跑 —— 直接隐藏会让用户以为
    * 这个步骤不存在或漏了日志。
    */
@@ -279,6 +281,8 @@ function nodeRows() {
   return labels.map((label, index) => {
     const events = byStep.get(label) || [];
     const last = events[events.length - 1];
+    const detail = [...events].reverse().find((event) => !event.phase && event.message);
+    const warning = [...events].reverse().find((event) => event.level === "warning");
     // 节点耗时由节点完成事件（phase=succeeded/failed）带出
     const finished = [...events].reverse().find((event) => event.duration_ms != null);
     let status = "idle";
@@ -293,10 +297,7 @@ function nodeRows() {
     const skippedEvent = events.find((event) => event.phase === "skipped");
     if (skippedEvent) {
       status = "skipped";
-      message =
-        label === "核对分单与舱单"
-          ? "已取消一致性核对，分单字段直接取自舱单"
-          : skippedEvent.message || skipReason(label);
+      message = skippedEvent.message || skipReason(label);
       duration = null;
     } else if (last) {
       const nextStarted = labels.slice(index + 1).some((name) => byStep.has(name));
@@ -304,6 +305,7 @@ function nodeRows() {
         status = "failed";
       } else if (succeeded || nextStarted || finished?.phase === "succeeded") {
         status = "succeeded";
+        if (last.phase === "succeeded" && (warning || detail)) message = (warning || detail).message;
       } else {
         status = "started";
       }
@@ -331,7 +333,7 @@ function nodeRows() {
     return {
       label,
       status,
-      warning: last && last.level === "warning",
+      warning: Boolean(warning) && status !== "skipped",
       message,
       at: last ? last.at : null,
       duration,
@@ -345,7 +347,7 @@ const NODE_HINTS = {
   解析文档: "渲染页图与文本层",
   "图像转写": "逐页视觉模型转写",
   "识别主单/分单/舱单": "规则 + 模型判定单据类型",
-  "分单局部精读": "只对分单页做四象限放大转写",
+  "局部精读": "有舱单时精读舱单页，否则精读分单页",
   "抽取分单或舱单字段": "有舱单只抽舱单、没有舱单才抽分单",
   "核对分单与舱单": "一致性核对已取消",
   "生成结果": "装配结果与待审核清单",
@@ -366,10 +368,8 @@ function skipReason(label) {
     kinds.has("manifest") || /舱单\s*\d+\s*行/.test(extractMessage);
   const hasHouse = kinds.has("house_bill") || /分单\s*\d+\s*份/.test(extractMessage);
 
-  if (label === "分单局部精读") {
-    if (hasManifest) return "有舱单，以舱单为准，已跳过";
-    if (hasHouse) return "分单页无需精读，已跳过";
-    if (kinds.size > 0) return "无分单，已跳过";
+  if (label === "局部精读") {
+    if (!hasHouse && !hasManifest && kinds.size > 0) return "无分单与舱单，已跳过";
     return "按路由跳过";
   }
   if (label === "抽取分单或舱单字段" && kinds.size === 0 && !hasHouse && !hasManifest) {
@@ -610,10 +610,10 @@ async function uploadFiles(input) {
     return;
   }
   const batch = files;
-  const maxBytes = 50 * 1024 * 1024;
+  const maxBytes = 20 * 1024 * 1024;
   const tooLarge = batch.find((file) => file.size > maxBytes);
   if (tooLarge) {
-    showToast(`${tooLarge.name} 超过 50MB 限制`, "error");
+    showToast(`${tooLarge.name} 超过 20MB 限制`, "error");
     dom.fileInput.value = "";
     return;
   }

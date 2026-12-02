@@ -10,12 +10,7 @@ import logging
 import re
 from typing import Any
 
-from app.agent.parsing import (
-    JsonParseError,
-    first_json_char,
-    parse_array,
-    parse_object,
-)
+from app.agent.output_validation import validate_classification, validate_house, validate_manifest
 from app.prompts.loader import (
     load_house_bill_extraction_prompt,
     load_house_zoom_prompt,
@@ -150,6 +145,16 @@ class ExtractionError(RuntimeError):
         self.message = message
 
 
+async def _complete_validated(gateway, label, system_prompt, human_prompt, validate, code):
+    try:
+        if hasattr(gateway, "complete_json"):
+            return await gateway.complete_json(label, system_prompt, human_prompt, validate)
+        # 兼容离线测试和已有自定义网关。
+        return validate(await gateway.complete(label, system_prompt, human_prompt))
+    except Exception as exc:
+        raise ExtractionError(code, f"{label}结果不可用：{exc}") from exc
+
+
 def _page_content(page: PageRecord) -> str:
     """页面内容：分单页优先给局部精读，整页转写留作版面参考。"""
 
@@ -220,13 +225,11 @@ async def classify_pages_with_llm(gateway, pages: list[PageRecord]) -> dict[int,
             text = text[:3000] + "…"
         blocks.append(f"PAGE {page.index}\n{text}")
     human = "请对以下页面逐页分类：\n\n" + "\n\n".join(blocks)
-    response = await gateway.complete(
-        "页面分类", load_segment_classification_prompt(), human
+    items = await _complete_validated(
+        gateway, "页面分类", load_segment_classification_prompt(), human,
+        lambda text: validate_classification(text, {page.index for page in pages}),
+        "CLASSIFY_INVALID",
     )
-    try:
-        items = parse_array(response)
-    except JsonParseError as exc:
-        raise ExtractionError("CLASSIFY_INVALID", f"页面分类结果不是合法 JSON：{exc}") from exc
 
     result: dict[int, dict[str, Any]] = {}
     for item in items:
@@ -259,13 +262,10 @@ async def extract_house_bill(
         "分单号与运输信息、发货人、收货人、通知人、申报与保险、制单与货物信息。"
         "缺失字段填 null，不要猜测。\n\n" + format_pages(pages, indexes)
     )
-    response = await gateway.complete(
-        "分单字段抽取", load_house_bill_extraction_prompt(), human
+    payload = await _complete_validated(
+        gateway, "分单字段抽取", load_house_bill_extraction_prompt(), human,
+        validate_house, "EXTRACT_INVALID",
     )
-    try:
-        payload = parse_object(response)
-    except JsonParseError as exc:
-        raise ExtractionError("EXTRACT_INVALID", f"分单抽取结果不是合法 JSON：{exc}") from exc
     return _normalize_house_bill_payload(payload)
 
 
@@ -276,23 +276,11 @@ async def extract_manifest(gateway, pages: list[PageRecord], indexes: list[int])
         "以下是舱单（Cargo Manifest）的全部页面内容，请逐行抽取。"
         "每个数据行输出一条记录，行顺序与舱单一致。\n\n" + format_pages(pages, indexes)
     )
-    response = await gateway.complete(
-        "舱单表格抽取", load_manifest_extraction_prompt(), human
+    payload = await _complete_validated(
+        gateway, "舱单表格抽取", load_manifest_extraction_prompt(), human,
+        validate_manifest, "EXTRACT_INVALID",
     )
-    payload: dict[str, Any] = {}
-    try:
-        if first_json_char(response) == "[":
-            # 兼容模型直接返回数组（没有 {"entries": [...]} 外壳）
-            entries = parse_array(response)
-        else:
-            payload = parse_object(response)
-            entries = payload.get("entries")
-    except JsonParseError as exc:
-        raise ExtractionError(
-            "EXTRACT_INVALID", f"舱单抽取结果不是合法 JSON：{exc}"
-        ) from exc
-    if not isinstance(entries, list):
-        raise ExtractionError("EXTRACT_INVALID", "舱单抽取结果缺少 entries 数组")
+    entries = payload["entries"]
 
     normalized_entries: list[dict[str, Any]] = []
     summary_rows: list[int] = []

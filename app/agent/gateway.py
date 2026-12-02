@@ -9,7 +9,9 @@ import asyncio
 import base64
 import logging
 import mimetypes
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -49,6 +51,14 @@ class ModelGateway:
     async def complete(self, label: str, system_prompt: str, human_prompt: str) -> str:
         messages = [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
         return await self._run(label, messages, vision=False)
+
+    async def complete_json(
+        self, label: str, system_prompt: str, human_prompt: str,
+        validate: Callable[[str], Any],
+    ) -> Any:
+        """JSON 解析与校验放入 provider 重试链，失败可切换备用模型。"""
+        messages = [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
+        return await self._run(label, messages, vision=False, validate=validate)
 
     async def complete_vision(
         self,
@@ -90,14 +100,20 @@ class ModelGateway:
         *,
         vision: bool,
         timeout: float | None = None,
-    ) -> str:
+        validate: Callable[[str], Any] | None = None,
+    ) -> Any:
         timeout_seconds = timeout or self.settings.model_timeout_seconds
 
         def make_call(provider: ModelProvider) -> ProviderCall:
-            async def factory() -> str:
+            async def factory() -> Any:
                 model = self._client(provider, vision=vision)
+                if validate is not None:
+                    model = model.bind(response_format={"type": "json_object"})
                 response = await model.ainvoke(messages)
-                return _content_to_text(response.content)
+                if (response.response_metadata or {}).get("finish_reason") == "length":
+                    raise ValueError("模型输出因长度限制被截断")
+                text = _content_to_text(response.content)
+                return validate(text) if validate is not None else text
 
             return ProviderCall(
                 provider=provider.name,
@@ -113,7 +129,7 @@ class ModelGateway:
         return await call_with_failover(
             label,
             calls,
-            should_retry=lambda text: not str(text or "").strip(),
+            should_retry=(lambda text: not str(text or "").strip()) if validate is None else None,
             circuit=self._circuit,
         )
 

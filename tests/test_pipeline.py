@@ -242,6 +242,16 @@ def test_reject_too_large(settings):
     assert excinfo.value.code == "FILE_TOO_LARGE"
 
 
+def test_upload_20_mb_boundary(settings):
+    service = make_service(settings.model_copy(update={"max_file_size_mb": 20}))
+    limit = 20 * 1024 * 1024
+    content = b"%PDF" + b"0" * (limit - 4)
+    service._validate_upload(UploadedDocument(filename="limit.pdf", content=content))
+    with pytest.raises(TaskError) as excinfo:
+        service._validate_upload(UploadedDocument(filename="large.pdf", content=content + b"0"))
+    assert excinfo.value.code == "FILE_TOO_LARGE"
+
+
 async def test_single_mode_merges_multiple_files_into_one_task(settings, tmp_path):
     """单票：同一主单的多个文件合成一个任务，页面按文件顺序拼接。"""
 

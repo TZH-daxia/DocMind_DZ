@@ -1,6 +1,7 @@
 """主单识别与页面分段规则。"""
 
 from app.collector.segmenter import (
+    CONTINUATION_HINT_PATTERN,
     PageKind,
     classify_page_by_rules,
     classify_pages,
@@ -174,6 +175,32 @@ def test_continuation_page_merges_into_previous_house_bill():
     assert len(house_segments) == 1
     assert house_segments[0].page_indexes == [1, 2]
     assert len(manifest_segments) == 1
+
+
+def test_continuation_markers_do_not_match_ordinary_words():
+    for text in ("CONTRACT", "CONDITIONS", "CONTACT", "CONTENT", "CONTROL"):
+        assert CONTINUATION_HINT_PATTERN.search(text) is None
+    for text in ("CONT", "CONT.", "CONTD", "CONT'D", "CONTINUED", "PAGE 2 OF 3", "续页"):
+        assert CONTINUATION_HINT_PATTERN.search(text) is not None
+
+
+def test_terms_page_is_excluded_after_house_bill():
+    terms = (
+        "NOTICE CONCERNING CARRIER'S LIMITATION OF LIABILITY\n"
+        "CONDITIONS OF CONTRACT\n"
+        "The shipper and consignee agree to the air waybill terms and flight rules."
+    )
+    kinds = classify_pages([(1, house_page("HAWB0001")), (2, terms)])
+    assert kinds[1].kind == "other"
+    assert kinds[1].continuation is False
+    house_segments = [item for item in group_segments(kinds) if item.kind == "house_bill"]
+    assert len(house_segments) == 1
+    assert house_segments[0].page_indexes == [1]
+
+
+def test_contract_reference_in_a_real_bill_is_not_a_terms_heading():
+    text = house_page("HAWB0001") + "\nPlease see conditions of contract for details."
+    assert classify_page_by_rules(text, previous_kind=None).kind == "house_bill"
 
 
 def test_two_house_bills_are_split_by_header():
