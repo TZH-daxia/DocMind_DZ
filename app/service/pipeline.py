@@ -25,12 +25,18 @@ from app.collector.locator import (
     read_handling_info,
     read_value_below_label,
 )
-from app.collector.parsers import ParserError, build_default_registry
+from app.collector.parsers import (
+    DocumentParser,
+    ParsedDocument,
+    ParserError,
+    build_default_registry,
+)
 from app.collector.segmenter import (
     PageKind,
     classify_pages,
     detect_master_bill,
     find_hawb_no,
+    find_master_no,
     group_segments,
     normalize_doc_no,
 )
@@ -55,6 +61,7 @@ from app.service.extraction import (
     extract_house_bill,
     extract_manifest,
     transcribe_page,
+    verify_empty_manifest,
 )
 from app.service.extraction import (
     transcribe_house_zoom as transcribe_house_zoom_page,
@@ -66,7 +73,6 @@ from app.service.review import build_review_items
 from app.storage.file_store import FileStore
 from app.storage.task_docs import (
     load_document,
-    load_documents,
     save_document,
     save_documents,
 )
@@ -163,12 +169,15 @@ def _has_master_number(
         if str((fields or {}).get("mawb") or "").strip():
             return True
 
-    entries: list[Any] = []
-    if manifest is not None:
-        if hasattr(manifest, "entries"):
-            entries = list(manifest.entries)
-        elif isinstance(manifest, dict):
-            entries = list(manifest.get("entries") or [])
+    if isinstance(manifest, ManifestDocument):
+        if manifest.master_no:
+            return True
+        entries = manifest.entries
+    else:
+        manifest_data = manifest or {}
+        if manifest_data.get("master_no"):
+            return True
+        entries = manifest_data.get("entries") or []
     for entry in entries:
         fields = entry.fields if hasattr(entry, "fields") else (entry.get("fields") or {})
         if str((fields or {}).get("mawb") or "").strip():
@@ -493,6 +502,18 @@ class PipelineError(RuntimeError):
         self.message = message
 
 
+async def _parse_in_thread(
+    parser: DocumentParser, source: Path, out_dir: Path, settings: Settings
+) -> ParsedDocument:
+    parse = asyncio.create_task(asyncio.to_thread(parser.parse, source, out_dir, settings))
+    try:
+        return await asyncio.shield(parse)
+    except asyncio.CancelledError:
+        # 线程仍可能写页面图，也要等它完成才释放 Office 槽位或重新执行此任务。
+        await asyncio.gather(parse, return_exceptions=True)
+        raise
+
+
 class Pipeline:
     def __init__(self, settings: Settings, store: FileStore, gateway: Any) -> None:
         self.settings = settings
@@ -546,13 +567,9 @@ class Pipeline:
                     async with self.gates.acquire(
                         "office", self.settings.office_concurrency
                     ):
-                        parsed = await asyncio.to_thread(
-                            parser.parse, source, out_dir, self.settings
-                        )
+                        parsed = await _parse_in_thread(parser, source, out_dir, self.settings)
                 else:
-                    parsed = await asyncio.to_thread(
-                        parser.parse, source, out_dir, self.settings
-                    )
+                    parsed = await _parse_in_thread(parser, source, out_dir, self.settings)
             except ParserError as exc:
                 raise PipelineError(exc.code, f"{item['name']}：{exc.message}") from exc
             if not parsed.pages:
@@ -777,7 +794,6 @@ class Pipeline:
                 }
 
         await asyncio.gather(*(zoom(page) for page in pending))
-        self.store.write_json_atomic(status_path, {"pages": records})
         merged_warnings = [*(state.get("warnings") or []), *warnings]
         self._save_pages(
             task_id,
@@ -788,6 +804,7 @@ class Pipeline:
             page_boundaries=state.get("page_boundaries") or [],
             files=state.get("files") or [],
         )
+        self.store.write_json_atomic(status_path, {"pages": records})
         done_count = sum(
             1 for item in records.values() if item.get("status") == "done"
         )
@@ -841,18 +858,6 @@ class Pipeline:
     # ------------------------------------------------------------------ 3
     async def classify_pages(self, state: AnalysisState) -> dict[str, Any]:
         task_id = state["task_id"]
-        cached = load_document(self.store, task_id)
-        if cached.get("segments"):
-            cached_pages = [
-                page.model_dump() for page in cached.get("pages") or []
-            ]
-            return {
-                "segments": cached.get("segments", []),
-                "master_bills": cached.get("master_bills", []),
-                "warnings": cached.get("warnings", []),
-                "pages": cached_pages or state.get("pages", []),
-            }
-
         pages = [PageRecord(**item) for item in state.get("pages") or []]
         warnings: list[str] = list(state.get("warnings") or [])
         boundaries = set(state.get("page_boundaries") or [])
@@ -1006,7 +1011,6 @@ class Pipeline:
                 )
                 hint = f"舱单 {manifest_pages} 页，未发现分单，仅抽取舱单字段"
             else:
-                self._save_segments(task_id, segments, master_bills, warnings, pages)
                 raise PipelineError(
                     "NO_DOCUMENT",
                     "未识别到主单、分单或舱单，请上传正确的单证文件",
@@ -1049,27 +1053,24 @@ class Pipeline:
     # ------------------------------------------------------------------ 4
     async def extract_documents(self, state: AnalysisState) -> dict[str, Any]:
         task_id = state["task_id"]
-        if self.store.documents_path(task_id).exists():
-            house_bills, manifest, cached_warnings = load_documents(
-                self.store, task_id
-            )
-            return {
-                "house_bills": house_bills,
-                "manifest": manifest,
-                "warnings": [*state.get("warnings", []), *cached_warnings],
-            }
-
         pages = [PageRecord(**item) for item in state.get("pages") or []]
         segments = [Segment(**item) for item in state.get("segments") or []]
         warnings: list[str] = list(state.get("warnings") or [])
 
         house_segments = [item for item in segments if item.kind == "house_bill"]
         manifest_segments = [item for item in segments if item.kind == "manifest"]
-        # 以舱单为准：有舱单时不再单独抽分单页（否则会得到两套互相矛盾的数据）
+        manifest_document = None
         if manifest_segments:
-            house_segments = []
+            manifest_document = await self._extract_manifest(state, pages, manifest_segments)
+            warnings.extend(manifest_document.warnings)
+            if manifest_document.entries:
+                house_segments = []
+            else:
+                warnings.append("已复核舱单无分单明细")
+                if house_segments:
+                    warnings.append("已改用独立分单页抽取")
 
-        total = len(house_segments) + (1 if manifest_segments else 0)
+        total = len(house_segments)
         finished = 0
         semaphore = asyncio.Semaphore(self.settings.house_bill_concurrency)
 
@@ -1192,59 +1193,10 @@ class Pipeline:
         for bill in failed:
             warnings.append(f"{bill.bill_id} 抽取失败，字段留空")
 
-        manifest_document: ManifestDocument | None = None
-        if manifest_segments:
-            page_indexes = [
-                index for segment in manifest_segments for index in segment.page_indexes
-            ]
-            await self._emit(
-                state, "抽取分单或舱单字段", "正在抽取舱单表格", 78
-            )
-            try:
-                result = await extract_manifest(self.gateway, pages, page_indexes)
-                # 舱单每行也做一次邮箱校正（只读一次 PDF 文本层）
-                pdf_path, page_map = self._source_context(
-                    task_id, pages, page_indexes
-                )
-                entries = []
-                for position, entry in enumerate(result["entries"], start=1):
-                    entry_fields = entry["fields"]
-                    entry_warnings = [
-                        *entry["warnings"],
-                        *self._correct_emails(entry_fields, pdf_path, page_map),
-                    ]
-                    entries.append(
-                        ManifestEntry(
-                            entry_id=f"mft_{position:04d}",
-                            line_no=entry["line_no"] or position,
-                            page_indexes=page_indexes,
-                            fields=entry_fields,
-                            field_locations=self._locate_manifest_fields(
-                                task_id, pages, page_indexes, entry_fields
-                            ),
-                            confidence=entry["confidence"],
-                            warnings=entry_warnings,
-                        )
-                    )
-                manifest_document = ManifestDocument(
-                    segment_id=manifest_segments[0].segment_id,
-                    page_indexes=page_indexes,
-                    entries=entries,
-                    warnings=result["warnings"],
-                )
-                if not entries:
-                    warnings.append("舱单未抽取出任何数据行")
-            except (ModelCallFailedError, ExtractionError) as exc:
-                warning = f"舱单抽取失败，无法核对：{exc}"
-                warnings.append(warning)
-                await self._emit(
-                    state, "抽取分单或舱单字段", warning, 82, "error"
-                )
-        if manifest_document is not None:
-            # 以舱单为准：每一行转成一份分单，前端只渲染分单页签
+        if manifest_document and manifest_document.entries:
             house_bills = _bills_from_manifest(manifest_document)
             warnings.append(
-                f"已按舱单生成 {len(house_bills)} 份分单（存在舱单时不使用分单页数据）"
+                f"已按舱单生成 {len(house_bills)} 份分单（存在舱单明细时不使用分单页数据）"
             )
 
         # 需求：没有主单号直接判定失败（主单号是 ERP 入库的必需条件）
@@ -1263,7 +1215,7 @@ class Pipeline:
         # 分单/舱单写 documents.json，候选写 candidates.json（同一事实只存一份）
         save_documents(self.store, task_id, house_bills, manifest_document, warnings)
         manifest_lines = len(manifest_document.entries) if manifest_document else 0
-        if manifest_document is not None:
+        if manifest_lines:
             summary_text = (
                 f"抽取完成：舱单 {manifest_lines} 行，已转换为 {len(house_bills)} 份分单"
             )
@@ -1281,19 +1233,73 @@ class Pipeline:
             "warnings": warnings,
         }
 
+    async def _extract_manifest(
+        self, state: AnalysisState, pages: list[PageRecord], manifest_segments: list[Segment]
+    ) -> ManifestDocument:
+        task_id = state["task_id"]
+        page_indexes = [index for segment in manifest_segments for index in segment.page_indexes]
+        await self._emit(state, "抽取分单或舱单字段", "正在抽取舱单表格", 55)
+        try:
+            result = await extract_manifest(self.gateway, pages, page_indexes)
+        except (ModelCallFailedError, ExtractionError) as exc:
+            logger.warning("任务 %s 舱单抽取失败：%s", task_id, exc)
+            raise PipelineError("MANIFEST_EXTRACT_FAILED", "舱单抽取失败，请重试") from exc
+
+        master_no = None
+        if not result["entries"]:
+            await self._emit(state, "抽取分单或舱单字段", "正在复核舱单是否有分单明细", 55)
+            try:
+                confirmed_empty = await verify_empty_manifest(self.gateway, pages, page_indexes)
+            except ExtractionError as exc:
+                logger.warning("任务 %s 舱单空结果复核失败：%s", task_id, exc)
+                confirmed_empty = False
+            if not confirmed_empty:
+                raise PipelineError("MANIFEST_UNCONFIRMED", "无法确认舱单明细，请核对原件后重试")
+            master_lines = [
+                line
+                for page in pages
+                if page.index in page_indexes
+                for line in f"{page.text}\n{page.zoom_text or ''}".splitlines()
+                if re.search(r"\b(?:MAWB|MASTER)\b|主单号|总单号|^\s*\|?\s*M\s*\|", line, re.I)
+            ]
+            master_no = find_master_no("\n".join(master_lines))
+
+        # 舱单每行也做一次邮箱校正（只读一次 PDF 文本层）
+        pdf_path, page_map = self._source_context(
+            task_id, pages, page_indexes
+        )
+        entries = []
+        for position, entry in enumerate(result["entries"], start=1):
+            entry_fields = entry["fields"]
+            entry_warnings = [
+                *entry["warnings"],
+                *self._correct_emails(entry_fields, pdf_path, page_map),
+            ]
+            entries.append(
+                ManifestEntry(
+                    entry_id=f"mft_{position:04d}",
+                    line_no=entry["line_no"] or position,
+                    page_indexes=page_indexes,
+                    fields=entry_fields,
+                    field_locations=self._locate_manifest_fields(
+                        task_id, pages, page_indexes, entry_fields
+                    ),
+                    confidence=entry["confidence"],
+                    warnings=entry_warnings,
+                )
+            )
+        return ManifestDocument(
+            segment_id=manifest_segments[0].segment_id,
+            master_no=master_no,
+            page_indexes=page_indexes,
+            entries=entries,
+            warnings=result["warnings"],
+        )
+
     # ------------------------------------------------------------------ 5
     async def verify_consistency(self, state: AnalysisState) -> dict[str, Any]:
         task_id = state["task_id"]
         comparisons_path = self.store.comparisons_path(task_id)
-        cached = self.store.read_json_or_none(comparisons_path)
-        if cached:
-            return {
-                "comparisons": cached.get("comparisons", []),
-                "totals_checks": cached.get("totals_checks", []),
-                "summary": cached.get("summary", {}),
-                "warnings": [*state.get("warnings", []), *cached.get("warnings", [])],
-            }
-
         # 需求变更：不再做分单/舱单一致性核对。
         # 有舱单时「分单」本身就是舱单行转换来的，两侧是同一份数据，比对恒为一致；
         # 只有分单时也没有另一侧可比。仍然落一份空 comparisons.json，
@@ -1348,6 +1354,10 @@ class Pipeline:
                 "NO_MAWB",
                 "未识别到主单号（MAWB），无法生成分单；请确认上传的是空运单证",
             )
+        if not house_bills and any(
+            page.kind == "other" and not page.text.strip() for page in pages
+        ):
+            raise PipelineError("DOCUMENT_UNCONFIRMED", "有页面无法识别，请核对是否包含分单后重试")
         # 舱单明细不进结果：结果里只保留转换后的分单；回查见 documents.json
         comparisons = [
             HouseBillComparison(**item) for item in state.get("comparisons") or []

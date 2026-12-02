@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from app.collector.parsers import ParserError, build_default_registry
+from app.config import Settings
 from tests.conftest import MASTER_PAGE, write_pdf
 
 
@@ -75,3 +76,20 @@ def test_unsupported_extension_raises():
     with pytest.raises(ParserError) as excinfo:
         build_default_registry().get(".txt")
     assert excinfo.value.code == "FILE_TYPE_NOT_SUPPORTED"
+
+
+def test_office_conversion_honors_pdf_page_limit(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.collector import parsers
+
+    settings.office_render_enabled = True
+    settings.max_pages = 1
+    converted = write_pdf(tmp_path / "converted.pdf", [MASTER_PAGE, MASTER_PAGE])
+    monkeypatch.setattr(parsers, "_office_to_pdf", lambda *_: converted)
+
+    parser = build_default_registry().get(".xlsx")
+    with pytest.raises(ParserError, match="文件共 2 页") as caught:
+        parser.parse(tmp_path / "manifest.xlsx", tmp_path, settings)
+    assert caught.value.code == "PAGE_LIMIT_EXCEEDED"
+    assert not list(tmp_path.glob("page_*.png"))

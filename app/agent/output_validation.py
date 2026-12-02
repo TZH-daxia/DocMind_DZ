@@ -56,6 +56,26 @@ class ManifestOutput(ModelOutput):
     warnings: list[str] | str | None = None
 
 
+class ManifestPageReview(BaseModel):
+    page: int = Field(gt=0)
+    status: Literal["has_details", "no_details", "unreadable"]
+    quote: str | None = None
+
+
+class ManifestEmptyReview(BaseModel):
+    pages: list[ManifestPageReview]
+
+
+def validate_manifest_empty_review(
+    text: str, page_indexes: set[int]
+) -> ManifestEmptyReview:
+    result = ManifestEmptyReview.model_validate(parse_object(text))
+    indexes = [page.page for page in result.pages]
+    if len(indexes) != len(page_indexes) or set(indexes) != page_indexes:
+        raise ValueError("舱单复核结果与输入页号不一致")
+    return result
+
+
 class PageOutput(ModelOutput):
     page: int = Field(gt=0)
     kind: Literal["master_bill", "house_bill", "manifest", "other"]

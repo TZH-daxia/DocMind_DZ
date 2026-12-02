@@ -1,9 +1,13 @@
 """端到端管线（注入假网关，不调用真实模型）。"""
 
 import asyncio
+import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from app.config import Settings
 from app.schemas.file import UploadedDocument
 from app.service.task_service import TaskError, TaskService
 from tests.conftest import (
@@ -13,6 +17,7 @@ from tests.conftest import (
     make_service,
     write_pdf,
 )
+from tests.fake_gateway import FakeModelGateway
 
 
 async def _run_task(service: TaskService, task_id: str) -> None:
@@ -376,3 +381,143 @@ def test_degenerate_transcription_is_detected():
         "REFRIGERANT PUMP\n"
     )
     assert _is_degenerate_transcription(normal) is False
+
+
+class _ManifestGateway(FakeModelGateway):
+    def __init__(
+        self, settings: Settings, response: str, review: dict[str, Any] | None
+    ) -> None:
+        super().__init__(settings)
+        self.response = response
+        self.review = review
+        self.calls = []
+
+    async def complete(self, label: str, system_prompt: str, human_prompt: str) -> str:
+        self.calls.append(label)
+        if label == "舱单表格抽取":
+            return self.response
+        if label == "舱单空结果复核":
+            return json.dumps(self.review)
+        return await super().complete(label, system_prompt, human_prompt)
+
+
+@pytest.mark.parametrize(
+    ("response", "review_status", "quote", "error"),
+    [
+        ("invalid json", "no_details", None, "MANIFEST_EXTRACT_FAILED"),
+        ('{"entries":[]}', "has_details", None, "MANIFEST_UNCONFIRMED"),
+        ('{"entries":[]}', "no_details", "TOTAL | 999", "MANIFEST_UNCONFIRMED"),
+    ],
+)
+async def test_manifest_failure_never_publishes_empty_success(
+    settings: Settings,
+    tmp_path: Path,
+    response: str,
+    review_status: str,
+    quote: str | None,
+    error: str,
+) -> None:
+    pdf = write_pdf(tmp_path / "bundle.pdf", [
+        MASTER_PAGE, house_page("TEST0001"), MANIFEST_PAGE,
+    ])
+    gateway = _ManifestGateway(settings, response, {
+        "pages": [{"page": 3, "status": review_status, "quote": quote}],
+    })
+    service = TaskService(settings, gateway=gateway)
+    upload = UploadedDocument(filename=pdf.name, content=pdf.read_bytes())
+    task_id = service.create_task(upload).task_id
+    await _run_task(service, task_id)
+
+    snapshot = service.get_snapshot(task_id)
+    assert snapshot.status == "failed"
+    assert snapshot.error.code == error
+    assert not service.store.documents_path(task_id).exists()
+    assert "分单字段抽取" not in gateway.calls
+    with pytest.raises(TaskError) as caught:
+        service.get_result(task_id)
+    assert caught.value.code == error
+
+
+@pytest.mark.parametrize(
+    ("with_master", "with_house"), [(True, False), (True, True), (False, False)]
+)
+async def test_confirmed_empty_manifest_uses_only_standalone_house_pages(
+    settings: Settings, tmp_path: Path, with_master: bool, with_house: bool
+) -> None:
+    pages = [MASTER_PAGE] if with_master else []
+    if with_house:
+        pages.append(house_page("TEST0001"))
+    pages.append(
+        "CARGO MANIFEST\nMAWB NO.: 999-12345678\n"
+        "HAWB NO. | ORIGIN | DEST | PCS | G.W. | CBM\nTOTAL | 42 | 2776"
+    )
+    pdf = write_pdf(tmp_path / "summary.pdf", pages)
+    gateway = _ManifestGateway(settings, '{"entries":[]}', {
+        "pages": [{"page": len(pages), "status": "no_details", "quote": "TOTAL | 42 | 2776"}],
+    })
+    service = TaskService(settings, gateway=gateway)
+    upload = UploadedDocument(filename=pdf.name, content=pdf.read_bytes())
+    task_id = service.create_task(upload).task_id
+    await _run_task(service, task_id)
+
+    snapshot = service.get_snapshot(task_id)
+    assert snapshot.status == "succeeded"
+    assert snapshot.house_bill_count == int(with_house)
+    assert snapshot.manifest_entry_count == 0
+    assert ("分单字段抽取" in gateway.calls) == with_house
+    assert service.store.read_json(service.store.documents_path(task_id))["manifest_empty_verified"]
+    if not with_house:
+        assert snapshot.step == "已识别主单，无分单可入库"
+
+
+async def test_confirmed_house_row_without_number_survives_manifest_pipeline(
+    settings: Settings, tmp_path: Path
+) -> None:
+    pdf = write_pdf(tmp_path / "manifest.pdf", [MASTER_PAGE, MANIFEST_PAGE])
+    gateway = _ManifestGateway(settings, json.dumps({
+        "entries": [
+            {"line_no": 1, "row_type": "H", "fields": {"hawb_no": None, "pieces": "12"}},
+            {"line_no": 2, "row_type": "H", "fields": {"hawb_no": "12345678901", "pieces": "8"}},
+        ],
+    }), None)
+    service = TaskService(settings, gateway=gateway)
+    upload = UploadedDocument(filename=pdf.name, content=pdf.read_bytes())
+    task_id = service.create_task(upload).task_id
+    await _run_task(service, task_id)
+
+    result = service.get_result(task_id)
+    assert [bill["fields"]["hawb"] for bill in result["house_bills"]] == ["识别失败", "12345678901"]
+    assert [bill["fields"]["zdpiece"] for bill in result["house_bills"]] == ["12", "8"]
+    assert "舱单空结果复核" not in gateway.calls
+
+
+async def test_over_page_limit_fails_before_rendering(settings: Settings, tmp_path: Path) -> None:
+    limit = settings.max_pages
+    pages = [MASTER_PAGE] + [""] * (limit - 1) + [MANIFEST_PAGE]
+    pdf = write_pdf(tmp_path / "too-many-pages.pdf", pages)
+    service = make_service(settings)
+    upload = UploadedDocument(filename=pdf.name, content=pdf.read_bytes())
+    task_id = service.create_task(upload).task_id
+    await _run_task(service, task_id)
+
+    snapshot = service.get_snapshot(task_id)
+    assert snapshot.status == "failed"
+    assert snapshot.error.code == "PAGE_LIMIT_EXCEEDED"
+    assert str(limit + 1) in snapshot.error.message
+    assert not list(service.store.task_dir(task_id).glob("src*/*.png"))
+    assert not snapshot.result_available
+
+
+
+async def test_master_with_unreadable_page_cannot_report_no_house_details(
+    settings: Settings, tmp_path: Path
+) -> None:
+    pdf = write_pdf(tmp_path / "master_and_unreadable.pdf", [MASTER_PAGE, ""])
+    service = make_service(settings)
+    upload = UploadedDocument(filename=pdf.name, content=pdf.read_bytes())
+    task_id = service.create_task(upload).task_id
+    await _run_task(service, task_id)
+
+    snapshot = service.get_snapshot(task_id)
+    assert snapshot.status == "failed"
+    assert snapshot.error.code == "DOCUMENT_UNCONFIRMED"

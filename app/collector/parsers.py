@@ -98,10 +98,11 @@ class PdfParser:
             with pymupdf.open(source) as pdf:
                 total = pdf.page_count
                 if total > settings.max_pages:
-                    document.warnings.append(
-                        f"文件共 {total} 页，仅解析前 {settings.max_pages} 页"
+                    raise ParserError(
+                        "PAGE_LIMIT_EXCEEDED",
+                        f"文件共 {total} 页，单文件最多支持 {settings.max_pages} 页，请拆分后重试",
                     )
-                for offset in range(min(total, settings.max_pages)):
+                for offset in range(total):
                     page = pdf.load_page(offset)
                     text = _normalize_text(page.get_text("text"))
                     image_path = out_dir / f"page_{offset + 1:03d}.png"

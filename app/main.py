@@ -126,11 +126,14 @@ async def lifespan(app: FastAPI):
     _echo(format_startup_banner(settings))
     # 启动先清一次过期产物；之后由周期任务每小时清一次（与托书识别一致）
     try:
-        removed = await asyncio.to_thread(service.run_data_retention_cleanup)
+        removed = await asyncio.to_thread(
+            service.run_data_retention_cleanup, skip_inflight=False
+        )
         if removed:
             logger.info("启动清理：删除 %s 个过期条目", removed)
     except Exception:
         logger.exception("启动清理任务产物失败")
+    await service.recover_interrupted_tasks()
     cleanup_task = asyncio.create_task(
         _periodic_data_cleanup(service, DATA_CLEANUP_INTERVAL_HOURS)
     )
@@ -140,6 +143,7 @@ async def lifespan(app: FastAPI):
         cleanup_task.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup_task
+        await service.shutdown()
         _echo(f"{settings.app_name} 已停止")
 
 

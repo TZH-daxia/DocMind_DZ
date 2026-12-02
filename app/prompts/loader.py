@@ -27,3 +27,7 @@ def load_house_bill_extraction_prompt() -> str:
 
 def load_manifest_extraction_prompt() -> str:
     return _load("manifest_extraction.md")
+
+
+def load_manifest_empty_verification_prompt() -> str:
+    return _load("manifest_empty_verification.md")

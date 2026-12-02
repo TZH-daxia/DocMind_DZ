@@ -183,18 +183,24 @@ class FileStore:
     def submission_path(self, task_id: str) -> Path:
         return self.task_dir(task_id) / "submission.json"
 
-    def cleanup_expired(self, retention_hours: float) -> int:
+    def cleanup_expired(
+        self, retention_hours: float, *, skip_inflight: bool = True
+    ) -> int:
         """删除超过保留期的任务目录与结果文件；retention_hours<=0 表示永久保留。"""
 
         if retention_hours <= 0:
             return 0
         cutoff = time.time() - retention_hours * 3600
         removed = 0
+        protected: set[str] = set()
         for task_dir in (self.root / "tasks").iterdir():
             if not task_dir.is_dir():
                 continue
             status = self.read_json_or_none(task_dir / "task_status.json") or {}
-            if isinstance(status, dict) and status.get("status") == "running":
+            if skip_inflight and isinstance(status, dict) and status.get("status") in {
+                "queued", "running",
+            }:
+                protected.add(task_dir.name)
                 continue
             try:
                 expired = task_dir.stat().st_mtime < cutoff
@@ -204,7 +210,7 @@ class FileStore:
                 shutil.rmtree(task_dir, ignore_errors=True)
                 removed += 1
         for result in (self.root / "results").iterdir():
-            if not result.is_file():
+            if result.stem in protected or not result.is_file():
                 continue
             try:
                 expired = result.stat().st_mtime < cutoff

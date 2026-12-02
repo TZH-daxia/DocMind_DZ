@@ -134,16 +134,6 @@ def save_documents(
     """写最终抽取结果与候选：候选只进 candidates.json，documents.json 不含。"""
 
     store.write_json_atomic(
-        store.documents_path(task_id),
-        {
-            "house_bills": [
-                bill.model_dump(exclude={"candidates"}) for bill in house_bills
-            ],
-            "manifest": manifest.model_dump() if manifest is not None else None,
-            "warnings": warnings,
-        },
-    )
-    store.write_json_atomic(
         store.candidates_path(task_id),
         {
             "house_bills": [
@@ -158,15 +148,37 @@ def save_documents(
             ]
         },
     )
+    store.write_json_atomic(
+        store.documents_path(task_id),
+        {
+            "house_bills": [
+                bill.model_dump(exclude={"candidates"}) for bill in house_bills
+            ],
+            "manifest": manifest.model_dump() if manifest is not None else None,
+            "warnings": warnings,
+            "manifest_empty_verified": manifest is not None and not manifest.entries,
+        },
+    )
 
 
 def load_documents(
     store: FileStore, task_id: str
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[str]]:
-    """读最终结果，并把 candidates.json 合并回分单（内存/API 结构不变）。"""
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[str]] | None:
+    """读取可续跑的抽取产物，并把 candidates.json 合并回分单。"""
 
-    data = store.read_json_or_none(store.documents_path(task_id)) or {}
-    house_bills = list(data.get("house_bills") or [])
+    data = store.read_json_or_none(store.documents_path(task_id))
+    if not isinstance(data, dict) or not isinstance(data.get("house_bills"), list):
+        return None
+    house_bills = data["house_bills"]
+    manifest = data.get("manifest")
+    if manifest is not None and (
+        not isinstance(manifest, dict)
+        or not isinstance(manifest.get("entries"), list)
+        or (not manifest["entries"] and data.get("manifest_empty_verified") is not True)
+    ):
+        return None
+    if not house_bills and manifest is None:
+        return None
     candidates_doc = store.read_json_or_none(store.candidates_path(task_id)) or {}
     by_bill = {
         item.get("bill_id"): item.get("candidates") or []
@@ -174,4 +186,4 @@ def load_documents(
     }
     for bill in house_bills:
         bill["candidates"] = by_bill.get(bill.get("bill_id"), [])
-    return house_bills, data.get("manifest"), list(data.get("warnings") or [])
+    return house_bills, manifest, list(data.get("warnings") or [])

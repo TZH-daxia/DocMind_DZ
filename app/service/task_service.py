@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.agent.gateway import build_gateway
 from app.config import Settings
-from app.schemas.documents import TaskSnapshot, WorkflowEvent
+from app.schemas.documents import AnalysisResult, TaskSnapshot, WorkflowEvent
 from app.schemas.file import UploadedDocument
 from app.schemas.submit import SubmitRequest, SubmitResponse
 from app.service.gates import ConcurrencyGates
@@ -112,6 +112,7 @@ class TaskService:
         self.settings = settings
         self.store = FileStore(settings)
         self._running: dict[str, asyncio.Task[None]] = {}
+        self._stopping = False
         self._lock = asyncio.Lock()
         # 进程内并发闸门：任务 / 模型 / Office 转 PDF 共用一套，便于统一观测排队
         self.gates = ConcurrencyGates()
@@ -238,8 +239,15 @@ class TaskService:
         return snapshot
 
     def start(self, task_id: str) -> None:
+        if self._stopping:
+            return
+        handle = self._running.get(task_id)
+        if handle is not None and not handle.done():
+            return
+        status = self._read_status(task_id)
+        if status.get("status") != "queued":
+            return
         if self.pipeline is None:
-            status = self._read_status(task_id)
             status.update(
                 status="failed",
                 step="处理失败",
@@ -249,101 +257,97 @@ class TaskService:
                     or "未配置模型密钥（DOCMIND_DZ_MODEL_API_KEY），无法执行抽取",
                 },
                 finished_at=datetime.now().astimezone().isoformat(),
+                interrupt_requested=None,
             )
             self._write_status(task_id, status)
             return
         self._ensure_graph()
-        if task_id in self._running and not self._running[task_id].done():
-            return
-        status = self._read_status(task_id)
-        if status.get("status") in TERMINAL_STATUSES:
-            return
         if status.get("interrupt_requested"):
             status["interrupt_requested"] = None
             self._write_status(task_id, status)
-        task = asyncio.create_task(self._run(task_id), name=f"analysis-{task_id}")
-        self._running[task_id] = task
+        handle = asyncio.create_task(self._run(task_id), name=f"analysis-{task_id}")
+        self._running[task_id] = handle
+        handle.add_done_callback(lambda done: self._run_done(task_id, done))
 
-    # ------------------------------------------------------------ 执行
-    async def _run(self, task_id: str) -> None:
-        status = self._read_status(task_id)
-        if status.get("status") in TERMINAL_STATUSES:
+    def _run_done(self, task_id: str, handle: asyncio.Task[None]) -> None:
+        if not handle.cancelled() and (exc := handle.exception()) is not None:
+            logger.error("任务 %s 收尾失败", task_id, exc_info=exc)
+        if self._running.get(task_id) is not handle:
             return
-        waiting = self.gates.waiting("task")
-        if waiting:
-            await self.emit_event(
-                task_id,
-                "排队调度",
-                f"等待执行槽位（前面 {waiting} 个任务）",
-                int(status.get("progress") or 0),
-            )
-        queued_at = time.perf_counter()
-        update: dict[str, Any] = {}
+        self._running.pop(task_id)
+        if self._stopping:
+            return
         try:
+            status = self._read_status(task_id)
+        except TaskNotFoundError:
+            return
+        # 旧执行退出前收到继续请求时，queued 已落盘，暂停标记仍属于旧执行。
+        if status.get("status") == "queued" and status.get("interrupt_requested") == "pause":
+            self.start(task_id)
+
+    async def _run(self, task_id: str) -> None:
+        try:
+            status = self._read_status(task_id)
+            if status.get("status") != "queued" or status.get("interrupt_requested"):
+                return
+            waiting = self.gates.waiting("task")
+            if waiting:
+                await self.emit_event(
+                    task_id,
+                    "排队调度",
+                    f"等待执行槽位（前面 {waiting} 个任务）",
+                    int(status.get("progress") or 0),
+                )
+            queued_at = time.perf_counter()
             assert self.graph is not None
-            # 排队期间快照保持 queued（与 docmind 一致），拿到槽位后才切 running
             async with self.gates.acquire(
                 "task", self.settings.max_concurrent_tasks
             ) as ahead:
                 waited = time.perf_counter() - queued_at
                 status = self._read_status(task_id)
-                if status.get("status") in TERMINAL_STATUSES:
+                if status.get("status") != "queued" or status.get("interrupt_requested"):
                     return
-                if status.get("interrupt_requested"):
-                    self._park_task(task_id, self._interrupt_kind(task_id))
-                    return
-                status.update(
-                    status="running",
-                    step="开始处理",
-                    progress=1,
-                    error=None,
-                    interrupt_requested=None,
-                )
+                progress = max(1, int(status.get("progress") or 0))
+                status.update(status="running", step="开始处理", progress=progress, error=None)
                 self._write_status(task_id, status)
                 if waited >= 1 or ahead:
                     await self.emit_event(
                         task_id,
                         "排队调度",
                         f"排队 {waited:.1f} 秒后获得执行槽位",
-                        1,
+                        progress,
                     )
                 state = self._build_state(task_id, status)
                 update = await self.graph.ainvoke(state)  # type: ignore[arg-type]
-        except TaskPausedError:
-            # 节点入口命中暂停：状态已由 pause_task 落盘，这里幂等收尾
-            self._park_task(task_id, "pause")
-            return
-        except TaskCancelledError:
-            self._park_task(task_id, "cancel")
-            return
-        except asyncio.CancelledError:
-            # pause/cancel 用 task.cancel() 打断在途 await：按落盘的中断意图收尾
-            self._park_task(task_id, self._interrupt_kind(task_id))
+            status = self._read_status(task_id)
+            if status.get("status") != "running":
+                return
+            result = update.get("result")
+            if not result:
+                raise PipelineError("INTERNAL_ERROR", "任务未产出结果文件")
+            self._finish(task_id, status, AnalysisResult.model_validate(result))
+        except (TaskPausedError, TaskCancelledError):
+            # 用户操作已先落盘。旧执行的收尾不覆盖它或继续请求。
             return
         except PipelineError as exc:
             await self._fail(task_id, exc.code, exc.message)
-            return
         except Exception as exc:  # noqa: BLE001 - 兜底避免任务永远停在 running
             logger.exception("任务 %s 执行失败", task_id)
             code = "MODEL_CALL_FAILED" if "调用失败" in str(exc) else "INTERNAL_ERROR"
             await self._fail(task_id, code, f"分析任务执行失败：{exc}")
-            return
-        finally:
-            self._running.pop(task_id, None)
 
-        result = update.get("result")
-        if not result:
-            await self._fail(task_id, "INTERNAL_ERROR", "任务未产出结果文件")
-            return
-        summary = result.get("summary") or {}
+    def _finish(self, task_id: str, status: dict[str, Any], result: AnalysisResult) -> None:
+        summary = result.summary
         status.update(
             status="succeeded",
-            step="处理完成",
+            step="处理完成" if summary.total_house_bills else "已识别主单，无分单可入库",
             progress=100,
-            finished_at=datetime.now().astimezone().isoformat(),
-            house_bill_count=summary.get("total_house_bills", 0),
-            manifest_entry_count=summary.get("total_manifest_entries", 0),
-            inconsistent_count=summary.get("inconsistent", 0),
+            finished_at=(result.finished_at or datetime.now().astimezone()).isoformat(),
+            house_bill_count=summary.total_house_bills,
+            manifest_entry_count=summary.total_manifest_entries,
+            inconsistent_count=summary.inconsistent,
+            interrupt_requested=None,
+            recovering_result=False,
         )
         self._write_status(task_id, status)
 
@@ -360,10 +364,19 @@ class TaskService:
             # 单票多文件：解析节点按这个列表逐份解析（为空则退回 uploaded_path）
             "files": status.get("files") or [],
             "reporter": TaskReporter(self, task_id),
-            "completed_nodes": self._completed_nodes(task_id),
         }
         # 断点续跑：跳过已完成节点时，state 里没有上游产物，需从磁盘回填
         doc = load_document(self.store, task_id)
+        self._check_legacy_page_limit(doc.get("warnings") or [])
+        extracted = load_documents(self.store, task_id)
+        comparisons_doc = self.store.read_json_or_none(self.store.comparisons_path(task_id))
+        state["completed_nodes"] = self._completed_nodes(
+            task_id,
+            doc,
+            has_extraction=extracted is not None,
+            has_comparisons=isinstance(comparisons_doc, dict)
+            and isinstance(comparisons_doc.get("summary"), dict),
+        )
         if doc.get("pages"):
             state["pages"] = [page.model_dump() for page in doc["pages"]]
             state["parser"] = doc.get("parser", "")
@@ -377,18 +390,15 @@ class TaskService:
                 state["segments"] = doc["segments"]
                 state["master_bills"] = doc.get("master_bills", [])
 
-        if self.store.documents_path(task_id).exists():
-            house_bills, manifest, doc_warnings = load_documents(self.store, task_id)
+        if extracted is not None and "extract_documents" in state["completed_nodes"]:
+            house_bills, manifest, doc_warnings = extracted
             state["house_bills"] = house_bills
             state["manifest"] = manifest
             state["warnings"] = list(
                 dict.fromkeys([*state.get("warnings", []), *doc_warnings])
             )
 
-        comparisons_doc = (
-            self.store.read_json_or_none(self.store.comparisons_path(task_id)) or {}
-        )
-        if comparisons_doc:
+        if "verify_consistency" in state["completed_nodes"] and isinstance(comparisons_doc, dict):
             state["comparisons"] = comparisons_doc.get("comparisons", [])
             state["totals_checks"] = comparisons_doc.get("totals_checks", [])
             state["summary"] = comparisons_doc.get("summary", {})
@@ -402,7 +412,14 @@ class TaskService:
             )
         return dict(state)
 
-    def _completed_nodes(self, task_id: str) -> list[str]:
+    def _completed_nodes(
+        self,
+        task_id: str,
+        doc: dict[str, Any],
+        *,
+        has_extraction: bool,
+        has_comparisons: bool,
+    ) -> list[str]:
         """按磁盘产物推断已完成节点，仅返回连续前缀，避免跳节点。
 
         判据跟着「节点有没有真的产出」走，而不是「有没有分单」：
@@ -411,7 +428,6 @@ class TaskService:
         """
 
         completed: list[str] = []
-        doc = self.store.read_json_or_none(self.store.document_path(task_id)) or {}
         if doc.get("pages"):
             completed.append("render_document")
             if doc.get("transcribed"):
@@ -421,12 +437,10 @@ class TaskService:
         else:
             return completed
         segments = doc.get("segments") or []
-        if segments:
-            completed.append("classify_pages")
-        else:
-            return completed
-
         kinds = {segment.get("kind") for segment in segments}
+        if not kinds.intersection({"master_bill", "house_bill", "manifest"}):
+            return completed
+        completed.append("classify_pages")
         # 只有主单：路由直接跳到结果装配，局部精读/抽取/核对都不执行
         if "house_bill" not in kinds and "manifest" not in kinds:
             completed.extend(
@@ -444,18 +458,20 @@ class TaskService:
         if has_target_pages and not self.store.zoom_status_path(task_id).exists():
             return completed
         completed.append("transcribe_house_zoom")
-        if not self.store.documents_path(task_id).exists():
+        if not has_extraction:
             return completed
         completed.append("extract_documents")
         # 核对节点在「只有分单」或「只有舱单」时会写一份空 comparisons.json，
         # 所以文件存在即视为已完成，续跑不会重复进这个节点
-        if not self.store.comparisons_path(task_id).exists():
+        if not has_comparisons:
             return completed
         completed.append("verify_consistency")
         return completed
 
     async def _fail(self, task_id: str, code: str, message: str) -> None:
         status = self._read_status(task_id)
+        if status.get("status") in FROZEN_STATUSES or status.get("interrupt_requested"):
+            return
         status.update(
             status="failed",
             step="处理失败",
@@ -495,7 +511,10 @@ class TaskService:
             )
             status = self._read_status(task_id)
             # 冻结态（暂停/终态）只追加时间线，不再改写状态，避免收尾事件覆盖
-            if status.get("status") not in FROZEN_STATUSES:
+            if (
+                status.get("status") not in FROZEN_STATUSES
+                and not status.get("interrupt_requested")
+            ):
                 status["step"] = step
                 # 进度只在节点边界推进（started/succeeded/skipped）。
                 # 节点内部的事件（逐页转写、逐份分单抽取等）只进时间线，
@@ -518,8 +537,13 @@ class TaskService:
             return 1
 
     def get_snapshot(self, task_id: str) -> TaskSnapshot:
-        snapshot = TaskSnapshot(**self._read_status(task_id))
-        snapshot.result_available = self.store.result_path(task_id).exists()
+        status = self._read_status(task_id)
+        snapshot = TaskSnapshot(**status)
+        snapshot.result_available = (
+            snapshot.status != "failed"
+            and not status.get("recovering_result")
+            and self.store.result_path(task_id).exists()
+        )
         return snapshot
 
     def list_tasks(self) -> list[TaskSnapshot]:
@@ -534,9 +558,11 @@ class TaskService:
                     snapshot = TaskSnapshot(**data)
                 except ValueError:
                     continue
-                snapshot.result_available = self.store.result_path(
-                    snapshot.task_id
-                ).exists()
+                snapshot.result_available = (
+                    snapshot.status != "failed"
+                    and not data.get("recovering_result")
+                    and self.store.result_path(snapshot.task_id).exists()
+                )
                 snapshots.append(snapshot)
         snapshots.sort(key=lambda item: item.created_at, reverse=True)
         return snapshots
@@ -559,19 +585,18 @@ class TaskService:
         return events
 
     def get_result(self, task_id: str) -> dict[str, Any]:
-        self._read_status(task_id)
+        status = self._read_status(task_id)
+        if status.get("status") == "failed":
+            error = status.get("error") or {}
+            raise TaskError(
+                error.get("code", "TASK_FAILED"),
+                error.get("message", "任务失败，无结果"),
+                http_status=409,
+            )
         result = self.store.read_json_or_none(self.store.result_path(task_id))
-        if result is None:
-            status = self._read_status(task_id)
-            if status.get("status") == "failed":
-                error = status.get("error") or {}
-                raise TaskError(
-                    error.get("code", "TASK_FAILED"),
-                    error.get("message", "任务失败，无结果"),
-                    http_status=409,
-                )
-            raise TaskError("RESULT_NOT_READY", "任务尚未完成，请稍后再试", http_status=409)
-        return result
+        if result is not None and not status.get("recovering_result"):
+            return result
+        raise TaskError("RESULT_NOT_READY", "任务尚未完成，请稍后再试", http_status=409)
 
     def submit(self, task_id: str, payload: SubmitRequest) -> SubmitResponse:
         """保存人工核对后的数据，并把任务标记为已提交。
@@ -769,7 +794,7 @@ class TaskService:
             status="queued",
             step="继续执行",
             error=None,
-            interrupt_requested=None,
+            interrupt_requested="pause",
             finished_at=None,
         )
         self._write_status(task_id, status)
@@ -801,7 +826,7 @@ class TaskService:
 
     def _cancel_handle(self, task_id: str) -> None:
         handle = self._running.get(task_id)
-        if handle is not None and not handle.done():
+        if handle is not None and not handle.done() and not handle.cancelling():
             handle.cancel()
 
     def _park_task(self, task_id: str, kind: str) -> None:
@@ -838,13 +863,6 @@ class TaskService:
         self.store.append_line(
             self.store.process_log_path(task_id), event.model_dump_json()
         )
-
-    def _interrupt_kind(self, task_id: str) -> str:
-        try:
-            status = self._read_status(task_id)
-        except TaskNotFoundError:
-            return "cancel"
-        return "pause" if status.get("interrupt_requested") == "pause" else "cancel"
 
     # ------------------------------------------------------------ 校验/文件
     def _validate_upload(self, upload: UploadedDocument) -> None:
@@ -899,14 +917,98 @@ class TaskService:
         self.store.write_json_atomic(self.store.task_status_path(task_id), status)
 
     # ------------------------------------------------------------ 运维
-    def run_data_retention_cleanup(self) -> int:
-        """清理超过保留期的任务产物，返回被删除的条目数。
+    @staticmethod
+    def _check_legacy_page_limit(warnings: list[str]) -> None:
+        if any("仅解析前" in warning for warning in warnings):
+            raise PipelineError("PAGE_LIMIT_EXCEEDED", "原件超过单文件页数限制，请拆分后重试")
 
-        服务启动时与之后每小时各执行一次（见 app/main.py）；
-        running 任务由 FileStore 跳过，不会误删在途任务。
-        """
+    def _result_for_recovery(self, task_id: str) -> AnalysisResult | None:
+        payload = self.store.read_json_or_none(self.store.result_path(task_id))
+        if payload is None:
+            return None
+        try:
+            result = AnalysisResult.model_validate(payload)
+        except ValueError:
+            logger.warning("任务 %s 结果文件无法读取，将从断点恢复", task_id)
+            return None
+        self._check_legacy_page_limit(result.warnings)
+        if (
+            result.task_id != task_id
+            or result.status != "succeeded"
+            or result.finished_at is None
+            or result.page_count == 0
+            or result.page_count != len(result.pages)
+            or result.summary.total_house_bills != len(result.house_bills)
+        ):
+            return None
+        if (
+            any(segment.kind == "manifest" for segment in result.segments)
+            and not result.summary.total_manifest_entries
+            and load_documents(self.store, task_id) is None
+        ):
+            # 历史任务可能在舱单抽取失败后，仍写了一份没有明细的成功结果。
+            return None
+        return result
 
-        removed = self.store.cleanup_expired(self.settings.data_retention_hours)
+    async def recover_interrupted_tasks(self) -> None:
+        """恢复保留期内的排队和执行中任务，沿用原任务和已有产物。"""
+
+        self._stopping = False
+        for snapshot in reversed(self.list_tasks()):
+            if snapshot.status not in {"queued", "running"}:
+                continue
+            task_id = snapshot.task_id
+            if task_id in self._running:
+                continue
+            try:
+                status = self._read_status(task_id)
+                if status.get("interrupt_requested"):
+                    status["interrupt_requested"] = None
+                    self._write_status(task_id, status)
+                result = self._result_for_recovery(task_id)
+                if result is not None:
+                    self._finish(task_id, status, result)
+                    continue
+                paths = (
+                    [item.get("path") for item in status["files"]]
+                    if status.get("files")
+                    else [status.get("uploaded_path")]
+                )
+                if not all(path and Path(path).is_file() for path in paths):
+                    raise PipelineError("SOURCE_FILE_NOT_FOUND", "任务原件缺失，请重新上传")
+                status.update(
+                    status="queued",
+                    step="服务重启，等待继续执行",
+                    recovering_result=self.store.result_path(task_id).exists(),
+                )
+                self._write_status(task_id, status)
+                await self.emit_event(
+                    task_id, status["step"], "从已完成的节点产物恢复任务", snapshot.progress
+                )
+                self.start(task_id)
+            except PipelineError as exc:
+                await self._fail(task_id, exc.code, exc.message)
+            except TaskNotFoundError:
+                continue
+            except Exception:
+                logger.exception("任务 %s 恢复失败", task_id)
+                await self._fail(task_id, "TASK_RECOVERY_FAILED", "任务恢复失败，请重新上传")
+
+    async def shutdown(self) -> None:
+        """收尾在途执行，保留任务快照供下次启动恢复。"""
+
+        self._stopping = True
+        handles = list(self._running.values())
+        for task_id in tuple(self._running):
+            self._cancel_handle(task_id)
+        await asyncio.gather(*handles, return_exceptions=True)
+
+    def run_data_retention_cleanup(self, *, skip_inflight: bool = True) -> int:
+        """清理超过保留期的任务产物，返回被删除的条目数。"""
+
+        removed = self.store.cleanup_expired(
+            self.settings.data_retention_hours, skip_inflight=skip_inflight
+        )
         if removed:
             logger.info("数据保留期清理完成：已删除 %s 个条目", removed)
         return removed

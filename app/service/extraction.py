@@ -10,10 +10,16 @@ import logging
 import re
 from typing import Any
 
-from app.agent.output_validation import validate_classification, validate_house, validate_manifest
+from app.agent.output_validation import (
+    validate_classification,
+    validate_house,
+    validate_manifest,
+    validate_manifest_empty_review,
+)
 from app.prompts.loader import (
     load_house_bill_extraction_prompt,
     load_house_zoom_prompt,
+    load_manifest_empty_verification_prompt,
     load_manifest_extraction_prompt,
     load_page_transcription_prompt,
     load_segment_classification_prompt,
@@ -39,6 +45,11 @@ PAGE_HEADER = "<<<PAGE {index}>>>"
 
 # 分单页会同时带「局部精读 + 整页转写」，上限放宽；仍保留截断防止超长页打爆上下文
 MAX_PAGE_CHARS = 12000
+_EXPLICIT_HOUSE_ROW = re.compile(r"^\s*(?:\|\s*)?H\s*\|", re.IGNORECASE | re.MULTILINE)
+_MANIFEST_EMPTY_QUOTE = re.compile(
+    r"\b(?:HAWB|AWB|MAWB|MASTER|TOTAL)\b|(?:^|\|)\s*[MT]\s*\||分单号|主单号|汇总|合计",
+    re.IGNORECASE,
+)
 
 # 标准键保持「舱单 / 核对口径」；分单接口名（mdg/zdpiece…）作为别名，
 # 分单归一化时再统一改写成接口字段名，避免舱单字段被分单命名吃掉。
@@ -71,6 +82,16 @@ FIELD_ALIASES: dict[str, tuple[str, ...]] = {
 # 舱单里「总运单汇总行」的行类型标记：这些行不产出分单
 _MASTER_ROW_TYPES = frozenset(
     {"M", "MAWB", "MASTER", "T", "TOTAL", "主单", "总单", "合计", "汇总"}
+)
+
+_HOUSE_ROW_TYPES = frozenset({"H", "HAWB", "HOUSE", "分单"})
+_MANIFEST_DETAIL_FIELDS = (
+    "pieces",
+    "weight",
+    "volume",
+    "pm",
+    *PARTY_INTERFACE_KEYS["shipper"].values(),
+    *PARTY_INTERFACE_KEYS["consignee"].values(),
 )
 
 # 汇总行的品名特征：没有分单号、品名又是「随附舱单/拼装」这类说明时按汇总行跳过
@@ -300,27 +321,26 @@ async def extract_manifest(gateway, pages: list[PageRecord], indexes: list[int])
         else:
             canonical.pop("hawb_no", None)
         hawb_no = str(canonical.get("hawb_no") or "").strip()
-        # 总运单汇总行：行类型明确标了主单/合计，或 AWB 号列本身就是主单号形状
-        is_master_row = row_type in _MASTER_ROW_TYPES or bool(
-            re.fullmatch(r"\d{3}-?\d{8}", hawb_no)
-        )
-        if is_master_row:
-            # 汇总行不产出分单（一致性核对已取消，汇总值也没有消费方）
+        confirmed_house = row_type in _HOUSE_ROW_TYPES
+        if row_type in _MASTER_ROW_TYPES or (
+            not confirmed_house and re.fullmatch(r"\d{11}", hawb_no)
+        ):
             continue
-        if not hawb_no and _looks_like_summary_row(canonical):
-            # 没有分单号、品名还写着 CONSOLIDATION / ATTACHED MANIFEST：汇总行
+        if not confirmed_house and not hawb_no and _looks_like_summary_row(canonical):
             summary_rows.append(_to_int(entry.get("line_no"), position))
             continue
-        if not hawb_no:
-            # 需求：有主单号、但这一行的分单号读不出来时仍作为数据行输出，
-            # 值填占位字样，避免整票数据被丢掉。
-            canonical["hawb_no"] = HAWB_UNRECOGNIZED
-            unrecognized_rows.append(_to_int(entry.get("line_no"), position))
-        # 舱单行的收发货人与分单同一套接口字段名（*_fhr_hawb / *_shr_hawb），
-        # 所以这里要展开参与人嵌套对象，否则 20 个当事人字段全是空。
+
         entry_fields = flatten_party_fields(
             canonical, keys=MANIFEST_FIELD_KEYS, parties=("shipper", "consignee")
         )
+        if not hawb_no:
+            # 兼容旧版没有 row_type 的输出：必须有本行的业务字段才能视为明细。
+            if not confirmed_house and not any(
+                entry_fields.get(key) for key in _MANIFEST_DETAIL_FIELDS
+            ):
+                continue
+            entry_fields["hawb_no"] = HAWB_UNRECOGNIZED
+            unrecognized_rows.append(_to_int(entry.get("line_no"), position))
         # 表格转写会把单元格里的换行写成 `|`（列分隔符），落库前统一换成空格，
         # 与分单的地址/名称口径一致；顺带把多行合并成一行，前端输入框不再出现竖线。
         entry_fields = {
@@ -330,7 +350,6 @@ async def extract_manifest(gateway, pages: list[PageRecord], indexes: list[int])
         normalized_entries.append(
             {
                 "line_no": _to_int(entry.get("line_no"), position),
-                # 舱单行字段与分单同构，但只用于展示与核对，不参与 ERP 入库
                 "fields": entry_fields,
                 "confidence": _to_float(
                     entry.get("confidence"), payload.get("confidence", 0.6)
@@ -350,6 +369,36 @@ async def extract_manifest(gateway, pages: list[PageRecord], indexes: list[int])
         "confidence": _to_float(payload.get("confidence"), 0.6),
         "warnings": warnings,
     }
+
+
+async def verify_empty_manifest(
+    gateway: Any, pages: list[PageRecord], indexes: list[int]
+) -> bool:
+    """只有全部舱单页都能用原文复核，才确认没有分单明细。"""
+
+    page_indexes = set(indexes)
+    source_text = {page.index: _page_content(page) for page in pages if page.index in page_indexes}
+    if not page_indexes or source_text.keys() != page_indexes or any(
+        not text or len(text) > MAX_PAGE_CHARS or _EXPLICIT_HOUSE_ROW.search(text)
+        for text in source_text.values()
+    ):
+        return False
+
+    review = await _complete_validated(
+        gateway,
+        "舱单空结果复核",
+        load_manifest_empty_verification_prompt(),
+        format_pages(pages, indexes),
+        lambda text: validate_manifest_empty_review(text, page_indexes),
+        "MANIFEST_UNCONFIRMED",
+    )
+    for page in review.pages:
+        quote = " ".join((page.quote or "").split()).casefold()
+        if page.status != "no_details" or not _MANIFEST_EMPTY_QUOTE.search(quote):
+            return False
+        if quote not in " ".join(source_text[page.page].split()).casefold():
+            return False
+    return True
 
 
 def canonical_payload(payload: dict[str, Any]) -> dict[str, Any]:

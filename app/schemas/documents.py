@@ -126,6 +126,7 @@ class ManifestEntry(BaseModel):
 
 class ManifestDocument(BaseModel):
     segment_id: str
+    master_no: str | None = None
     page_indexes: list[int] = Field(default_factory=list)
     entries: list[ManifestEntry] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
