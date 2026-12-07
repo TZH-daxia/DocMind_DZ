@@ -247,7 +247,7 @@ ssh -L 8010:127.0.0.1:8010 root@<服务器IP>
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/analysis/tasks` | 上传单证创建任务（multipart：`files`（可多个，最多 5）、`file`（兼容单文件）、`context`） |
+| POST | `/analysis/tasks` | 上传单证创建任务（multipart：`files`（可多个，最多 5）、`file`（兼容单文件）、`uploaded_by`（可选上传账号）） |
 | GET | `/analysis/tasks` | 任务列表（状态、进度、差异计数） |
 | GET | `/analysis/tasks/{task_id}` | 任务状态与进度 |
 | GET | `/analysis/tasks/{task_id}/events` | **SSE** 实时事件流（进度时间线） |

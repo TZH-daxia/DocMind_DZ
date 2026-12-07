@@ -234,6 +234,7 @@ class TaskSnapshot(BaseModel):
     submitted: bool = False
     submitted_at: datetime | None = None
     submission_code: str | None = None
+    # 兼容旧任务及旧客户端读取任务快照。
     context: dict[str, Any] = Field(default_factory=dict)
     # 识别方式：single=单票（同一主单的多个文件合成一个任务）；batch=批量（一个文件一个任务）
     mode: Literal["single", "batch"] = "batch"

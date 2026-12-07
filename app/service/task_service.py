@@ -155,9 +155,9 @@ class TaskService:
     def create_task(
         self,
         upload: UploadedDocument | list[UploadedDocument],
-        context: dict[str, Any] | None = None,
         *,
         mode: str = "batch",
+        uploaded_by: str | None = None,
     ) -> TaskSnapshot:
         """创建任务。
 
@@ -210,7 +210,7 @@ class TaskService:
             "house_bill_count": 0,
             "manifest_entry_count": 0,
             "inconsistent_count": 0,
-            "context": context or {},
+            "uploaded_by": (uploaded_by or "").strip() or None,
             "mode": mode,
             # 单票：多个原件；批量：只有一个。解析节点按这个列表逐份解析
             "files": files,
@@ -219,22 +219,23 @@ class TaskService:
         }
         self._write_status(task_id, status)
         logger.info(
-            "创建任务 %s（%s，%s，%s 个文件）",
+            "创建任务 %s（%s，%s，%s 个文件，uploaded_by=%r）",
             task_id,
             status["source_name"],
             mode,
             len(files),
+            status["uploaded_by"],
         )
         return TaskSnapshot(**status)
 
     def create_and_start(
         self,
         upload: UploadedDocument | list[UploadedDocument],
-        context: dict[str, Any] | None = None,
         *,
         mode: str = "batch",
+        uploaded_by: str | None = None,
     ) -> TaskSnapshot:
-        snapshot = self.create_task(upload, context, mode=mode)
+        snapshot = self.create_task(upload, mode=mode, uploaded_by=uploaded_by)
         self.start(snapshot.task_id)
         return snapshot
 
@@ -358,7 +359,6 @@ class TaskService:
             "task_id": task_id,
             "uploaded_path": status.get("uploaded_path", ""),
             "source_name": status.get("source_name", ""),
-            "context": status.get("context") or {},
             "created_at": status.get("created_at"),
             "mode": status.get("mode") or "batch",
             # 单票多文件：解析节点按这个列表逐份解析（为空则退回 uploaded_path）

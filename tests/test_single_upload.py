@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -40,7 +41,7 @@ def test_single_mode_accepts_multiple_files(tmp_path: Path) -> None:
             ("files", ("a.pdf", b"%PDF-1.4 test", "application/pdf")),
             ("files", ("b.pdf", b"%PDF-1.4 test", "application/pdf")),
         ],
-        data={"mode": "single"},
+        data={"mode": "single", "uploaded_by": " auditor "},
     )
 
     assert response.status_code == 200
@@ -48,6 +49,9 @@ def test_single_mode_accepts_multiple_files(tmp_path: Path) -> None:
     assert body["mode"] == "single"
     assert len(body["files"]) == 2
     assert "等 2 个文件" in body["source_name"]
+    assert "uploaded_by" not in body
+    status_path = tmp_path / "data" / "tasks" / body["task_id"] / "task_status.json"
+    assert json.loads(status_path.read_text(encoding="utf-8"))["uploaded_by"] == "auditor"
 
 
 def test_batch_mode_rejects_multiple_files(tmp_path: Path) -> None:
@@ -71,7 +75,7 @@ def test_upload_requires_at_least_one_file(tmp_path: Path) -> None:
     """完全不带文件时不建空任务。"""
 
     client = _client(tmp_path)
-    response = client.post(_tasks_url(), data={"context": "{}"})
+    response = client.post(_tasks_url())
 
     assert response.status_code == 400
     assert response.json()["detail"]["code"] == "FILE_REQUIRED"
@@ -105,15 +109,19 @@ def test_upload_rejects_unknown_mode(tmp_path: Path) -> None:
 
 
 def test_legacy_file_field_still_works(tmp_path: Path) -> None:
-    """旧的单文件字段 `file` 保持兼容（批量模式的调用方还在用）。"""
+    """旧客户端只发单文件和 context 时，仍能创建批量任务。"""
 
     client = _client(tmp_path)
     response = client.post(
         _tasks_url(),
         files=[("file", ("a.pdf", b"%PDF-1.4 test", "application/pdf"))],
+        data={"context": "{}"},
     )
 
     assert response.status_code == 200
     body = response.json()
     assert body["mode"] == "batch"
     assert len(body["files"]) == 1
+    assert body["context"] == {}
+    status_path = tmp_path / "data" / "tasks" / body["task_id"] / "task_status.json"
+    assert json.loads(status_path.read_text(encoding="utf-8"))["uploaded_by"] is None

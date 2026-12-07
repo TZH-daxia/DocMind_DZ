@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from typing import Any
 
@@ -47,9 +46,7 @@ async def create_task(
         default=None, description="兼容单文件上传（批量模式）"
     ),
     mode: str = Form(default="batch", description="single=单票，batch=批量"),
-    context: str | None = Form(
-        default=None, description="附加上下文，JSON 字符串（可选）"
-    ),
+    uploaded_by: str | None = Form(default=None, description="上传账号（可选，用于排障）"),
     service: TaskService = Depends(get_task_service),
 ) -> dict[str, Any]:
     """创建识别任务。
@@ -73,17 +70,6 @@ async def create_task(
             detail={"code": "TOO_MANY_FILES", "message": "一次最多上传 5 个文件"},
         )
 
-    parsed_context: dict[str, Any] = {}
-    if context:
-        try:
-            value = json.loads(context)
-            parsed_context = value if isinstance(value, dict) else {}
-        except json.JSONDecodeError:
-            raise HTTPException(
-                status_code=400,
-                detail={"code": "CONTEXT_INVALID", "message": "context 必须是合法 JSON"},
-            ) from None
-
     uploads = [
         UploadedDocument(
             filename=item.filename or "document",
@@ -93,7 +79,7 @@ async def create_task(
         for item in targets
     ]
     try:
-        snapshot = service.create_and_start(uploads, parsed_context, mode=mode)
+        snapshot = service.create_and_start(uploads, mode=mode, uploaded_by=uploaded_by)
     except TaskError as exc:
         raise _http_error(exc) from exc
     return snapshot.model_dump(mode="json")
