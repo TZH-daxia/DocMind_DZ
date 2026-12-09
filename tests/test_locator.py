@@ -606,6 +606,30 @@ def test_search_variants_only_adds_thousands_for_short_numbers() -> None:
     assert "7,525,855,105" not in _search_variants("07525855105")
 
 
+def test_manifest_repeated_header_is_located_on_hawb_page(tmp_path: Path) -> None:
+    """多页舱单重复印页头时，优先使用本条分单所在页的坐标。"""
+
+    import pymupdf
+
+    path = tmp_path / "manifest_repeated_header.pdf"
+    with pymupdf.open() as document:
+        for hawb in ("DZMS260901", "DZMS260903"):
+            page = document.new_page(width=PAGE_WIDTH, height=PAGE_HEIGHT)
+            page.insert_text((40, 80), "999-12345678  CA1234  2026-12-09")
+            page.insert_text((40, 300), hawb)
+        document.save(path)
+
+    fields = {
+        "hawb_no": "DZMS260903",
+        "mawb": "999-12345678",
+        "hbh": "CA1234",
+        "hbrq": "2026-12-09",
+    }
+    locations = locate_manifest_fields(path, {2: 1, 3: 2}, fields)
+
+    assert {key: locations[key][0]["page"] for key in fields} == dict.fromkeys(fields, 3)
+
+
 def test_manifest_header_field_is_located_from_another_page(tmp_path: Path) -> None:
     """页头字段（航班号）印在另一页时也要有框。
 

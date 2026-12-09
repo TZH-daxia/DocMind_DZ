@@ -1040,11 +1040,10 @@ def locate_manifest_fields(
 
     located = False
     locations: dict[str, list[dict[str, Any]]] = {}
+    cross_page_headers: dict[str, list[dict[str, Any]]] = {}
     try:
         with pymupdf.open(pdf_path) as pdf:
-            # 逐页累积，**不能**在锚点命中的那一页就 return：
-            # 一份单据可能跨多页（行在续页、页头字段在前一页），早退会让
-            # 页头字段（mawb/hbh/hbrq）在别的页时永远没有框。
+            # 页头可能在续页重复，也可能只印在首页。其他页的匹配仅用于兜底。
             for global_index, page_no in page_map.items():
                 if page_no < 1 or page_no > pdf.page_count:
                     continue
@@ -1074,9 +1073,11 @@ def locate_manifest_fields(
                             card_bottom = min(card_bottom, other.y0 - 5)
                             break
 
+                page_locations = locations if anchor_rect is not None else cross_page_headers
                 for key, value in fields.items():
-                    if key in locations:
-                        # 前面的页已经定位到：保留第一次命中，避免跨页抖动
+                    if key in locations or key in page_locations:
+                        continue
+                    if anchor_rect is None and key not in PAGE_LEVEL_KEYS:
                         continue
                     rect = _locate_manifest_field_rect(
                         page,
@@ -1088,7 +1089,7 @@ def locate_manifest_fields(
                     )
                     if rect is None:
                         continue
-                    locations[key] = [
+                    page_locations[key] = [
                         {
                             "page": global_index,
                             "bbox": _normalize_box(
@@ -1101,6 +1102,7 @@ def locate_manifest_fields(
                 # PDF 文本层里找不到分单号（扫描件 / Office 转换丢文本）：
                 # 退到整页搜索，至少让能搜到的字段有高亮，而不是整行都没有。
                 return locate_fields(pdf_path, page_map, fields)
+            locations = cross_page_headers | locations
             # 行内/整页都没成功的字段，用「栏位名所在块 → 已定位字段的并集区域」补框，
             # 避免「识别到值但点上去没有框」。
             _fill_missing_locations(pdf, page_map, fields, locations)
